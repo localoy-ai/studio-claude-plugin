@@ -41,7 +41,7 @@ import tempfile
 import threading
 import urllib.request
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 HOME_DIR = ".localoy-studio"  # product manifest studio.json "home"
 EXE = "localoyd.exe" if os.name == "nt" else "localoyd"
