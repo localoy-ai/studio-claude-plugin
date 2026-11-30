@@ -11,14 +11,14 @@ Localoy credit.
 
 ```bash
 claude plugin marketplace add localoy-ai/studio-claude-plugin
-claude plugin install localoy-studio-code@localoy
+claude plugin install localoy-studio@localoy
 ```
 
 Then start Claude Code in (or next to) your footage folder and ask for a
 film. To check the setup, ask Claude to run `studio-run --where`.
 
 Update: `claude plugin marketplace update localoy`. Remove:
-`claude plugin uninstall localoy-studio-code@localoy`.
+`claude plugin uninstall localoy-studio@localoy`.
 
 ## You need
 

@@ -1,4 +1,4 @@
-# localoy-studio-code
+# localoy-studio
 
 Claude Code plugin that drives Localoy Studio, the video editor, from Claude
 on your own Claude plan. Claude writes small JSON batches of Studio actions
@@ -10,7 +10,7 @@ Install:
 
 ```bash
 claude plugin marketplace add localoy-ai/studio-claude-plugin
-claude plugin install localoy-studio-code@localoy
+claude plugin install localoy-studio@localoy
 ```
 
 Needs Localoy Studio 0.2.1 or newer, opened once and signed in, and running

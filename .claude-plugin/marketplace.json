@@ -4,8 +4,8 @@
   "description": "Localoy's plugins for Claude Code.",
   "plugins": [
     {
-      "name": "localoy-studio-code",
-      "source": "./plugins/localoy-studio-code",
+      "name": "localoy-studio",
+      "source": "./plugins/localoy-studio",
       "description": "Edit videos in Localoy Studio from Claude Code on your own Claude plan: Claude plans the cut, Studio cuts, renders and exports on your computer.",
       "category": "productivity",
       "homepage": "https://localoy.ai/studio/"
