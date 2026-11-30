@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""studio-run: drive Localoy Studio from a batch file (code mode).
+
+    studio-run BATCH.json -C FOOTAGE_FOLDER      run a batch, print short results
+    studio-run - -C FOLDER <<'EOF' ... EOF        batch on stdin
+    studio-run --where                            where Studio's daemon and home are
+    studio-run --describe transition sfx          Studio's own words on those actions
+    studio-run --mcp                              be the MCP server (the plugin's .mcp.json)
+    studio-run --version
+
+A batch is a JSON list of Studio actions, e.g.
+    [{"action": "new", "name": "trip", "preset": "reel-9x16"},
+     {"action": "add", "file": "beach.mp4", "from": 2, "to": 5}]
+(or {"actions": [...]}, or one action per line). Each action is one call
+of Studio's `studio` tool, sent through `localoyd -mcp-bridge` to the
+running Studio app, which works on FOOTAGE_FOLDER. Results are trimmed to
+their useful lines; the full text of every result goes to a log file whose
+path is printed last. Frames that `look` returns are saved as image files
+(their paths are printed) so they can be opened with the Read tool.
+
+Cost: actions that bill the person's Localoy account (a clean export takes
+Studio credit; export's picture checks, paper_edit, edl, film and every
+generated voice, music, picture or video take AI credit) are held. The
+batch stops before the first one and prints what it would cost, read from
+Studio. Run the rest again with --approve-cost once the person has said yes
+(or put "approve_cost": true on that one action). The MCP server holds them
+the same way.
+
+Python 3 standard library only. Studio must be installed and running.
+"""
+import argparse
+import base64
+import datetime
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.request
+
+VERSION = "0.2.0"
+
+HOME_DIR = ".localoy-studio"  # product manifest studio.json "home"
+EXE = "localoyd.exe" if os.name == "nt" else "localoyd"
+
+
+def studio_home():
+    return os.environ.get("LOCALOY_STUDIO_HOME") or os.path.join(os.path.expanduser("~"), HOME_DIR)
+
+
+def _ver(s):
+    out = []
+    for x in s.split("-")[0].split("."):
+        try:
+            out.append(int(x))
+        except ValueError:
+            out.append(0)
+    return out
+
+
+def find_daemon(home):
+    """The daemon binary, found the way Studio's own launcher finds it:
+    $LOCALOY_STUDIO_DAEMON, else a
+    self-updated one in <home>/bin/<current>/, else the one inside the app."""
+    env = os.environ.get("LOCALOY_STUDIO_DAEMON")
+    if env:
+        return env
+    cands = []
+    try:
+        cur = open(os.path.join(home, "bin", "current")).read().strip()
+        if cur:
+            cands.append(os.path.join(home, "bin", cur, EXE))
+    except OSError:
+        pass
+    # Both chips, the native one first: a Python running under Rosetta (or
+    # x64 emulation on Windows ARM) reports x86_64 on an arm64 computer.
+    m = platform.machine().lower()
+    native_arm = m in ("arm64", "aarch64")
+    if sys.platform == "darwin" and not native_arm:
+        try:
+            native_arm = subprocess.run(["sysctl", "-n", "hw.optional.arm64"], capture_output=True,
+                                        text=True).stdout.strip() == "1"
+        except OSError:
+            pass
+    archs = ["arm64", "x64"] if native_arm else ["x64", "arm64"]
+    if sys.platform == "darwin":
+        roots = [os.path.join(r, "Localoy Studio.app", "Contents", "Resources")
+                 for r in ("/Applications", os.path.expanduser("~/Applications"))]
+    elif os.name == "nt":
+        roots = [os.path.join(r, "Localoy Studio") for r in
+                 (os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles")) if r]
+    else:
+        roots = ["/usr/lib/localoy-studio", "/usr/lib/Localoy Studio", "/opt/localoy-studio"]
+    for root in roots:
+        for arch in archs:
+            cands.append(os.path.join(root, "bin", arch, EXE))
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    sys.exit("studio-run: can't find Localoy Studio's daemon (localoyd). Install Studio and open it once, "
+             "or set LOCALOY_STUDIO_DAEMON to its path. Looked in:\n  " + "\n  ".join(cands))
+
+
+def read_batch(path):
+    text = sys.stdin.read() if path == "-" else open(path, encoding="utf-8").read()
+    text = text.strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        data = [json.loads(l) for l in text.splitlines() if l.strip() and not l.lstrip().startswith("//")]
+    if isinstance(data, dict):
+        data = data.get("actions", [data])
+    for i, a in enumerate(data):
+        if not isinstance(a, dict) or not (a.get("action") or isinstance(a.get("actions"), list)):
+            sys.exit(f"studio-run: item {i} has no \"action\": {json.dumps(a)[:200]}")
+    return data
+
+
+TIMELINE = re.compile(r"^\S.*\.studio\.json: \d+ × \d+, ")
+
+
+def drop_timeline(text):
+    """Studio follows most results with the whole timeline; keep only its
+    header line ("x.studio.json: 1080 × 1920, 30 fps, 12s long.")."""
+    lines = text.splitlines()
+    for i, l in enumerate(lines):
+        if TIMELINE.match(l):
+            items = sum(1 for x in lines[i + 1:] if x.startswith("- "))
+            head = l.strip()
+            if "show lists" not in head:
+                head += f" {items} items (show lists them)"
+            return "\n".join(lines[:i] + [head])
+    return text
+
+
+def trim(text, max_lines, width=400):
+    if width <= 0:
+        width = 1 << 30
+    lines = []
+    for l in text.strip().splitlines():
+        # A long one-line report (export's scene check) reads better a sentence a line.
+        parts = re.split(r"(?<=[.:]) (?=[A-Z])", l) if len(l) > width else [l]
+        lines += [x if len(x) <= width else x[:width] + " …" for x in parts]
+    lines = [l for l in lines if l.strip()]
+    if max_lines <= 0 or len(lines) <= max_lines:
+        return lines
+    head = max_lines - 3
+    return lines[:head] + [f"… {len(lines) - head - 2} more lines in the log …"] + lines[-2:]
+
+
+def label(a):
+    keys = [k for k in ("name", "file", "id", "kind", "preset", "query", "use", "at") if k in a]
+    bits = [f"{k}={json.dumps(a[k], ensure_ascii=False)}" for k in keys[:3]]
+    if not a.get("action"):
+        return f"actions ({len(a.get('actions') or [])} at once)"
+    return a["action"] + (" " + " ".join(bits) if bits else "")
+
+
+# What bills, by action (as of Studio 0.2.1).
+# Everything not here runs on this computer and bills nothing.
+PICTURE_MODEL = {"export", "paper_edit", "edl", "film", "storyboard", "final_cut", "sculpt"}
+GENERATES = {"voice", "music", "picture", "video", "character", "film", "storyboard", "final_cut"}
+BILLED = PICTURE_MODEL | GENERATES
+
+
+def billed(a):
+    """The billed action names in a (a batch item, or Studio's own
+    {actions: [...]} many-at-once form)."""
+    out = []
+    if a.get("action") in BILLED:
+        out.append(a["action"])
+    for x in a.get("actions") or []:
+        if isinstance(x, dict) and x.get("action") in BILLED:
+            out.append(x["action"])
+    return out
+
+
+def strip_approval(a):
+    a.pop("approve_cost", None)
+    for x in a.get("actions") or []:
+        if isinstance(x, dict):
+            x.pop("approve_cost", None)
+    return a
+
+
+def account(home):
+    """Studio's own account view (GET /v1/account on the running daemon):
+    signed in or not, AI credit, Studio credit and its price a minute."""
+    try:
+        d = json.load(open(os.path.join(home, "daemon.json")))
+        r = urllib.request.Request(f"http://127.0.0.1:{d['port']}/v1/account",
+                                   headers={"Authorization": "Bearer " + d["token"]})
+        return json.load(urllib.request.urlopen(r, timeout=10))
+    except Exception:
+        return None
+
+
+def money(micros):
+    return f"${micros / 1e6:.2f}" if micros >= 10_000 else f"${micros / 1e6:.3f}"
+
+
+LENGTH = re.compile(r"\.studio\.json: \d+ × \d+, [\d.]+ fps, ([\d.]+)s long")
+
+
+def cost_note(names, a, acct, show_text, prices_text):
+    """Plain lines saying what this action would bill, from the account."""
+    sync = (acct or {}).get("sync") or {}
+    ai = (sync.get("credit") or {}).get("text")
+    sc = sync.get("studio_credit")
+    lines = []
+    if acct and acct.get("state") != "signed_in":
+        lines.append("Studio is signed out: sign in to Localoy in Studio first.")
+    if "export" in names:
+        fmt = str(a.get("format") or "mp4").lower()
+        m = LENGTH.search(show_text or "")
+        secs = float(m.group(1)) if m else None
+        length = f"{secs:.1f} s" if secs else "the film"
+        if fmt != "mp4":
+            lines.append(f"Sound-only export ({fmt}) of {length}: no Studio credit.")
+        elif sc and sc.get("price_micros_per_min"):
+            price = sc["price_micros_per_min"]
+            est = (secs or 0) / 60 * price
+            have = sc.get("micros") or 0
+            ptxt = sc.get("price_text") or (money(price) + "/min")
+            left = sc.get("text") or (money(have) + " left")
+            this = f"; about {money(est)} for this film" if secs else ""
+            if sc.get("empty") or have <= 0 or (secs and have < est):
+                lines.append(f"Export of {length} comes out WATERMARKED: {left}. ({ptxt}{this}; "
+                             "the person adds Studio credit in Studio.)")
+            else:
+                lines.append(f"Clean export of {length}: {('about ' + money(est)) if secs else 'by the minute'} "
+                             f"of Studio credit ({ptxt}; {left}). Charged at the export.")
+        else:
+            lines.append(f"Export of {length}: clean if the account has Studio credit (charged by the "
+                         "minute of film, at the export; the price shows in Studio), else watermarked.")
+    if set(names) & PICTURE_MODEL:
+        what = sorted(set(names) & PICTURE_MODEL)
+        lines.append(f"{', '.join(what)} asks Studio's picture model about the shots: a small amount of AI credit"
+                     + (f" ({ai})." if ai else "."))
+    gen = sorted(set(names) & GENERATES)
+    if gen:
+        lines.append(f"{', '.join(gen)} is a paid make on AI credit. Prices from Studio:")
+        want = [l.strip() for l in (prices_text or "").splitlines()
+                if any(g in l.lower() for g in gen)][:8]
+        lines += ["  " + l for l in want] or ["  (run {\"action\": \"prices\"} to see them)"]
+    return lines
+
+
+class Bridge:
+    def __init__(self, daemon, home, folder, agent):
+        args = [daemon, "-mcp-bridge", "-home", home]
+        if agent:
+            args += ["-agent", agent]
+        env = dict(os.environ, LOCALOY_HOST_DIR=folder)
+        self.p = subprocess.Popen(args, cwd=folder, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1)
+        self.err = []
+        threading.Thread(target=lambda: self.err.extend(self.p.stderr), daemon=True).start()
+        self.n = 0
+
+    def send(self, msg):
+        self.p.stdin.write(json.dumps(msg) + "\n")
+        self.p.stdin.flush()
+
+    def call(self, method, params):
+        self.n += 1
+        mid = self.n
+        self.send({"jsonrpc": "2.0", "id": mid, "method": method, "params": params})
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                raise RuntimeError("the bridge stopped: " + "".join(self.err)[-800:])
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if d.get("id") == mid:
+                return d
+
+    def tool(self, args):
+        """One studio call's text (used for the cost check: show, prices)."""
+        d = self.call("tools/call", {"name": "studio", "arguments": args})
+        res = d.get("result") or {}
+        return "\n".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+            self.p.wait(timeout=10)
+        except Exception:
+            self.p.kill()
+
+
+def run(opts):
+    folder = os.path.abspath(opts.folder or os.getcwd())
+    if not os.path.isdir(folder):
+        sys.exit(f"studio-run: no folder {folder}")
+    batch = read_batch(opts.batch)
+    home = studio_home()
+    daemon = find_daemon(home)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_dir = opts.out or os.path.join(tempfile.gettempdir(), "studio-run")
+    os.makedirs(out_dir, exist_ok=True)
+    log_path = os.path.join(out_dir, f"run-{stamp}.log")
+    log = open(log_path, "w", encoding="utf-8")
+    b = Bridge(daemon, home, folder, opts.agent)
+    failed, held = 0, False
+    try:
+        init = b.call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                     "clientInfo": {"name": "studio-run", "version": "1"}})
+        if "error" in init:
+            sys.exit("studio-run: " + init["error"].get("message", json.dumps(init["error"])))
+        b.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        for i, a in enumerate(batch, 1):
+            names = billed(a)
+            if names and not (opts.approve_cost or a.get("approve_cost")):
+                proj = {"project": a["project"]} if a.get("project") else {}
+                show = b.tool(dict(action="show", **proj)) if "export" in names else ""
+                prices = b.tool({"action": "prices"}) if set(names) & GENERATES else ""
+                print(f"[{i}/{len(batch)}] {label(a)} — HELD: bills the Localoy account, not run")
+                for l in cost_note(names, a, account(home), show, prices):
+                    print("  " + l)
+                print("  Tell the person this and ask. Once they say yes, run the remaining actions "
+                      "again with --approve-cost.")
+                rest = len(batch) - i
+                if rest:
+                    print(f"stopped: {rest} more action(s) after it not run")
+                held = True
+                break
+            strip_approval(a)
+            full = opts.full or a.pop("_full", False)
+            limit = 0 if full else (opts.lines * 3 if a.get("action") == "show" else opts.lines)
+            log.write(f"=== {i}. {json.dumps(a, ensure_ascii=False)}\n")
+            d = b.call("tools/call", {"name": "studio", "arguments": a})
+            res = d.get("result") or {}
+            is_err = "error" in d or res.get("isError")
+            texts, pics = [], []
+            if "error" in d:
+                texts.append(d["error"].get("message", json.dumps(d["error"])))
+            for j, c in enumerate(res.get("content", [])):
+                if c.get("type") == "text":
+                    texts.append(c.get("text", ""))
+                elif c.get("type") == "image" and c.get("data"):
+                    ext = {"image/png": "png", "image/webp": "webp"}.get(c.get("mimeType"), "jpg")
+                    p = os.path.join(out_dir, f"look-{stamp}-{i}-{j}.{ext}")
+                    open(p, "wb").write(base64.b64decode(c["data"]))
+                    pics.append(p)
+            text = "\n".join(texts)
+            shown = text if (full or a.get("action") == "show") else drop_timeline(text)
+            log.write(text + "\n" + "".join(f"[image] {p}\n" for p in pics))
+            log.flush()
+            mark = "ERROR" if is_err else "ok"
+            print(f"[{i}/{len(batch)}] {label(a)} — {mark}")
+            for l in trim(shown, limit, 0 if is_err else 400):
+                print("  " + l)
+            for p in pics:
+                print("  frame: " + p)
+            sys.stdout.flush()
+            if is_err:
+                failed += 1
+                if not opts.keep_going:
+                    rest = len(batch) - i
+                    if rest:
+                        print(f"stopped: {rest} action(s) not run (use --keep-going to run past errors)")
+                    break
+    finally:
+        b.close()
+        log.close()
+    print(f"log: {log_path}")
+    return 1 if failed else (3 if held else 0)
+
+
+def describe(opts):
+    """Print Studio's own description of its actions (from the running app),
+    only the sentences that mention each term when terms are given."""
+    home = studio_home()
+    b = Bridge(find_daemon(home), home, os.getcwd(), opts.agent)
+    try:
+        b.call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                              "clientInfo": {"name": "studio-run", "version": "1"}})
+        b.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        d = b.call("tools/list", {})
+    finally:
+        b.close()
+    if "error" in d:
+        sys.exit("studio-run: " + d["error"].get("message", ""))
+    tool = next(t for t in d["result"]["tools"] if t["name"] == "studio")
+    sentences = re.split(r"(?<=[.;]) (?=[A-Z]|[a-z_]+ \{)", tool["description"])
+    terms = [t.lower() for t in opts.describe if t]
+    for s in sentences:
+        if not terms or any(t in s.lower() for t in terms):
+            print("- " + s.strip())
+    return 0
+
+
+def mcp(opts):
+    """Be the MCP stdio server: a pipe to `localoyd -mcp-bridge` that holds
+    calls that bill (BILLED) until they carry "approve_cost": true, and
+    answers the first try with what it would cost. Everything else passes
+    through untouched."""
+    home = studio_home()
+    folder = os.environ.get("LOCALOY_HOST_DIR") or os.getcwd()
+    args = [find_daemon(home), "-mcp-bridge", "-home", home] + (["-agent", opts.agent] if opts.agent else [])
+    p = subprocess.Popen(args, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         text=True, encoding="utf-8", bufsize=1)
+    out_lock = threading.Lock()
+    mine, lists = {}, set()  # our own calls' answers; ids of tools/list asks
+
+    def emit(obj_or_line):
+        line = obj_or_line if isinstance(obj_or_line, str) else json.dumps(obj_or_line)
+        with out_lock:
+            sys.stdout.write(line.rstrip("\n") + "\n")
+            sys.stdout.flush()
+
+    def pump():
+        for line in p.stdout:
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            mid = d.get("id")
+            if isinstance(mid, str) and mid.startswith("studio-run:"):
+                ev = mine.get(mid)
+                if ev:
+                    ev.append(d)
+                    ev[0].set()
+                continue
+            if mid in lists and isinstance(d.get("result"), dict):
+                lists.discard(mid)
+                for t in d["result"].get("tools", []):
+                    if t.get("name") == "studio":
+                        t["description"] = (t.get("description", "") + " COST: a call with an action that "
+                            "bills the person's Localoy account (" + ", ".join(sorted(BILLED)) + ") is held "
+                            "and answered with what it would cost; tell the person, and once they agree send "
+                            "it again with approve_cost: true.")
+                        t.get("inputSchema", {}).get("properties", {})["approve_cost"] = {
+                            "type": "boolean",
+                            "description": "true once the person agreed to what this call bills"}
+                emit(d)
+                continue
+            emit(line)
+
+    threading.Thread(target=pump, daemon=True).start()
+    seq = [0]
+    send_lock = threading.Lock()
+
+    def send(line):
+        with send_lock:
+            p.stdin.write(line.rstrip("\n") + "\n")
+            p.stdin.flush()
+
+    def ask(arguments):
+        seq[0] += 1
+        mid = f"studio-run:{seq[0]}"
+        ev = [threading.Event()]
+        mine[mid] = ev
+        send(json.dumps({"jsonrpc": "2.0", "id": mid, "method": "tools/call",
+                         "params": {"name": "studio", "arguments": arguments}}))
+        ev[0].wait(120)
+        mine.pop(mid, None)
+        res = (ev[1] if len(ev) > 1 else {}).get("result") or {}
+        return "\n".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
+
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            send(line)
+            continue
+        if msg.get("method") == "tools/list":
+            lists.add(msg.get("id"))
+        params = msg.get("params") or {}
+        if msg.get("method") == "tools/call" and params.get("name") == "studio":
+            a = params.get("arguments") or {}
+            names = billed(a)
+            if names and not a.get("approve_cost"):
+                proj = {"project": a["project"]} if a.get("project") else {}
+                show = ask(dict(action="show", **proj)) if "export" in names else ""
+                prices = ask({"action": "prices"}) if set(names) & GENERATES else ""
+                note = ["Held, not run: this call bills the person's Localoy account. Nothing in it ran."]
+                if a.get("actions"):
+                    note.append("Send the actions that don't bill in their own call first, and this one alone.")
+                note += cost_note(names, a, account(home), show, prices)
+                note.append("Tell the person and ask. Once they say yes, send the same call again with "
+                            "\"approve_cost\": true.")
+                emit({"jsonrpc": "2.0", "id": msg.get("id"),
+                      "result": {"content": [{"type": "text", "text": "\n".join(note)}], "isError": True}})
+                continue
+            if names:
+                strip_approval(a)
+                line = json.dumps(msg)
+        send(line)
+    try:
+        p.stdin.close()
+        p.wait(timeout=10)
+    except Exception:
+        p.kill()
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="studio-run", description=__doc__.split("\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    ap.add_argument("batch", nargs="?", help="batch file (JSON), or - for stdin")
+    ap.add_argument("-C", "--folder", help="the film's folder (footage, <name>.studio.json); default: here")
+    ap.add_argument("-n", "--lines", type=int, default=12, help="lines kept per result (show gets 3x; default 12)")
+    ap.add_argument("--full", action="store_true", help="print every result in full (or \"_full\": true on one action)")
+    ap.add_argument("-k", "--keep-going", action="store_true", help="run the rest of the batch after an error")
+    ap.add_argument("--approve-cost", action="store_true",
+                    help="run actions that bill the Localoy account (only after the person said yes)")
+    ap.add_argument("--version", action="version", version="studio-run " + VERSION)
+    ap.add_argument("--agent", help="the Studio agent the calls act as (default Fizz)")
+    ap.add_argument("--out", help="where logs and frames go (default: <tmp>/studio-run)")
+    ap.add_argument("--describe", nargs="*", metavar="TERM",
+                    help="print Studio's own action reference (only sentences with TERM, e.g. --describe transition)")
+    ap.add_argument("--where", action="store_true", help="print the daemon and home this would use")
+    ap.add_argument("--mcp", action="store_true", help="serve MCP on stdio (used by the plugin's .mcp.json)")
+    opts = ap.parse_args()
+    if opts.mcp:
+        return mcp(opts)
+    if opts.describe is not None:
+        return describe(opts)
+    if opts.where:
+        home = studio_home()
+        running = os.path.isfile(os.path.join(home, "daemon.json"))
+        print(f"daemon: {find_daemon(home)}\nhome:   {home}\nStudio running: {'yes' if running else 'no (open Localoy Studio)'}")
+        acct = account(home) if running else None
+        if acct:
+            sync = acct.get("sync") or {}
+            print("signed in: " + ("yes" if acct.get("state") == "signed_in" else "no (sign in to Localoy in Studio)"))
+            if (sync.get("credit") or {}).get("text"):
+                print("AI credit: " + sync["credit"]["text"])
+            sc = sync.get("studio_credit")
+            if sc:
+                print("Studio credit (clean exports): " + (sc.get("text") or "") +
+                      (f", {sc['price_text']}" if sc.get("price_text") else ""))
+        return 0
+    if not opts.batch:
+        ap.error("give a batch file (or -), or --where")
+    return run(opts)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

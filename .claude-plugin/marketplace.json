@@ -1,0 +1,14 @@
+{
+  "name": "localoy",
+  "owner": { "name": "Localoy", "url": "https://localoy.ai" },
+  "description": "Localoy's plugins for Claude Code.",
+  "plugins": [
+    {
+      "name": "localoy-studio-code",
+      "source": "./plugins/localoy-studio-code",
+      "description": "Edit videos in Localoy Studio from Claude Code on your own Claude plan: Claude plans the cut, Studio cuts, renders and exports on your computer.",
+      "category": "productivity",
+      "homepage": "https://localoy.ai/studio/"
+    }
+  ]
+}

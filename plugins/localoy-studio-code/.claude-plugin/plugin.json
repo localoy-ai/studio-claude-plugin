@@ -1,0 +1,20 @@
+{
+  "name": "localoy-studio-code",
+  "version": "0.2.0",
+  "description": "Edit videos in Localoy Studio from Claude Code on your own Claude plan. Claude writes small batches of Studio actions and runs each in one command (code mode); an MCP server is the fallback. Anything that bills your Localoy account is held until you say yes.",
+  "author": {
+    "name": "Localoy",
+    "url": "https://localoy.ai"
+  },
+  "homepage": "https://localoy.ai/studio/",
+  "license": "MIT",
+  "keywords": [
+    "video",
+    "video-editing",
+    "studio",
+    "localoy",
+    "reels",
+    "travel"
+  ],
+  "repository": "https://github.com/localoy-ai/studio-claude-plugin"
+}
